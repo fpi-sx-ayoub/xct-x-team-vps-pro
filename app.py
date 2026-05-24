@@ -43,6 +43,7 @@ except ImportError:
     import requests
 
 from flask import Flask, render_template_string, request, jsonify, session, redirect, url_for, send_file, Response
+from werkzeug.utils import secure_filename
 
 warnings.filterwarnings('ignore')
 
@@ -306,14 +307,46 @@ def ensure_user_folder(username):
     p = get_user_path(username)
     os.makedirs(p, exist_ok=True)
 
-def is_path_allowed(username, requested_path):
-    if username == MASTER_USERNAME:
-        return True
-    user_path = get_user_path(username)
+def _is_within_base(base_path, candidate_path):
     try:
-        return os.path.realpath(requested_path).startswith(os.path.realpath(user_path))
+        return os.path.commonpath([os.path.realpath(base_path), os.path.realpath(candidate_path)]) == os.path.realpath(base_path)
     except Exception:
         return False
+
+def is_path_allowed(username, requested_path):
+    if not requested_path:
+        return False
+    if username == MASTER_USERNAME:
+        return True
+    user_path = os.path.realpath(get_user_path(username))
+    try:
+        raw_path = requested_path if os.path.isabs(requested_path) else os.path.join(user_path, requested_path)
+        normalized = os.path.normpath(raw_path)
+        existing_target = normalized if os.path.exists(normalized) else os.path.dirname(normalized) or user_path
+        if not _is_within_base(user_path, existing_target):
+            return False
+        final_target = os.path.join(os.path.realpath(os.path.dirname(normalized) or user_path), os.path.basename(normalized))
+        return _is_within_base(user_path, final_target)
+    except Exception:
+        return False
+
+def sanitize_user_filename(filename):
+    cleaned = secure_filename(os.path.basename((filename or '').replace('\\', '/')))
+    return cleaned or f"file_{uuid.uuid4().hex[:8]}"
+
+def resolve_user_path(username, requested_path=None):
+    base_path = get_user_path(username)
+    if username == MASTER_USERNAME:
+        return os.path.realpath(requested_path or base_path)
+    raw_path = requested_path or base_path
+    normalized = os.path.normpath(raw_path if os.path.isabs(raw_path) else os.path.join(base_path, raw_path))
+    parent_path = normalized if os.path.exists(normalized) else os.path.dirname(normalized) or base_path
+    if not _is_within_base(base_path, parent_path):
+        raise PermissionError('Forbidden path')
+    final_path = os.path.join(os.path.realpath(os.path.dirname(normalized) or base_path), os.path.basename(normalized))
+    if not _is_within_base(base_path, final_path):
+        raise PermissionError('Forbidden path')
+    return final_path
 
 def can_user_login(username):
     sessions = load_user_sessions()
@@ -394,14 +427,19 @@ port_processes    = {}  # للبورتات الإضافية
 
 def extract_and_find_main(zip_path, extract_to):
     try:
+        base_extract = os.path.realpath(extract_to)
         with zipfile.ZipFile(zip_path, 'r') as z:
-            z.extractall(extract_to)
+            for member in z.infolist():
+                target = os.path.realpath(os.path.join(base_extract, member.filename))
+                if not _is_within_base(base_extract, target):
+                    raise ValueError('Unsafe archive path detected')
+            z.extractall(base_extract)
         main_files = ['main.py', 'app.py', 'bot.py', 'run.py', 'start.py', 'index.py']
-        for root, dirs, files in os.walk(extract_to):
+        for root, dirs, files in os.walk(base_extract):
             for f in files:
                 if f.lower() in main_files:
                     return os.path.join(root, f)
-        for root, dirs, files in os.walk(extract_to):
+        for root, dirs, files in os.walk(base_extract):
             for f in files:
                 if f.endswith(('.py', '.js', '.php', '.sh')):
                     return os.path.join(root, f)
@@ -634,7 +672,7 @@ html,body{height:100%;background:#1f2933;color:#d6dde3;display:flex;align-items:
   <h1>XcT x TeaM<span class="accent">LLC</span></h1>
   <div class="maint-msg">{{ message }}</div>
   <a href="/login" class="back-btn">← الرجوع لتسجيل الدخول</a>
-  <div class="foot">Pterodactyl® © 2015 - 2026</div>
+  <div class="foot"><a href="/register" style="color:#8bb7ff;text-decoration:none">إنشاء حساب / طلب حساب</a><br>Pterodactyl® © 2015 - 2026</div>
 </div>
 </body>
 </html>
@@ -725,8 +763,38 @@ body{
     <button class="btn" type="submit">Login</button>
     {% if error %}<div class="error">{{ error }}</div>{% endif %}
   </form>
-  <div class="foot">Pterodactyl® © 2015 - 2026</div>
+  <div class="foot"><a href="/register" style="color:#8bb7ff;text-decoration:none">إنشاء حساب / طلب حساب</a><br>Pterodactyl® © 2015 - 2026</div>
 </div>
+</body>
+</html>
+'''
+
+REGISTER_TEMPLATE = r'''
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>XcT x TeaM LLC — Register</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;font-family:'Inter','Segoe UI',Tahoma,sans-serif}
+body{background:#111a21;color:#d6dde3;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}
+.card{width:min(520px,94vw);background:#1f2933;border:1px solid rgba(41,199,211,.25);border-radius:12px;padding:28px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
+h1{font-size:24px;margin-bottom:12px;color:#fff}.accent{color:#29c7d3}.msg{line-height:1.9;color:#b8c5cf;font-size:15px}.actions{margin-top:20px;display:flex;gap:12px;flex-wrap:wrap}.btn{display:inline-block;padding:11px 16px;border-radius:8px;text-decoration:none;font-weight:700}.btn-primary{background:#2f6fed;color:#fff}.btn-secondary{background:#2b3a43;color:#d6dde3}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>XcT x TeaM <span class="accent">LLC</span></h1>
+    <div class="msg">
+      إنشاء الحسابات يتم من لوحة المالك فقط حتى لا يتم فتح تسجيل عشوائي داخل السيرفر.<br>
+      إذا كنت مالك الموقع فقم بالدخول بحساب المالك ثم أضف المستخدم من تبويب <b>Users</b> داخل اللوحة.<br>
+      وإذا كنت مستخدماً عادياً فاطلب من المالك إنشاء حساب لك.
+    </div>
+    <div class="actions">
+      <a class="btn btn-primary" href="/login">العودة لتسجيل الدخول</a>
+    </div>
+  </div>
 </body>
 </html>
 '''
@@ -2432,6 +2500,10 @@ def index():
         user_path=get_user_path(session['username'])
     )
 
+@app.route('/register')
+def register_page():
+    return render_template_string(REGISTER_TEMPLATE)
+
 @app.route('/login', methods=['GET', 'POST'])
 def login_page():
     if request.method == 'GET':
@@ -2541,8 +2613,9 @@ def activity_api():
 @app.route('/api/files')
 @login_required
 def list_files_api():
-    p = request.args.get('path', get_user_path(session['username']))
-    if not is_path_allowed(session['username'], p):
+    try:
+        p = resolve_user_path(session['username'], request.args.get('path', get_user_path(session['username'])))
+    except PermissionError:
         return jsonify({'success': False, 'error': 'forbidden'}), 403
     files = []
     try:
@@ -2562,14 +2635,13 @@ def list_files_api():
 def upload_file_api():
     try:
         f = request.files.get('file')
-        p = request.form.get('path', get_user_path(session['username']))
         if not f:
             return jsonify({'success': False, 'error': 'No file provided'}), 400
-        if not is_path_allowed(session['username'], p):
-            return jsonify({'success': False, 'error': 'Forbidden'}), 403
+        p = resolve_user_path(session['username'], request.form.get('path', get_user_path(session['username'])))
         os.makedirs(p, exist_ok=True)
-        f.save(os.path.join(p, f.filename))
-        log_activity(session['username'], 'server.file.upload', f.filename)
+        safe_name = sanitize_user_filename(f.filename or 'upload')
+        f.save(os.path.join(p, safe_name))
+        log_activity(session['username'], 'server.file.upload', safe_name)
         return jsonify({'success': True})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -2582,8 +2654,7 @@ def create_folder_api():
         path = d.get('path', '')
         if not path:
             return jsonify({'success': False, 'error': 'No path provided'}), 400
-        if not is_path_allowed(session['username'], path):
-            return jsonify({'success': False, 'error': 'Forbidden'}), 403
+        path = resolve_user_path(session['username'], path)
         os.makedirs(path, exist_ok=True)
         log_activity(session['username'], 'server.file.mkdir', path)
         return jsonify({'success': True})
@@ -2598,8 +2669,7 @@ def create_file_api():
         path = d.get('path', '')
         if not path:
             return jsonify({'success': False, 'error': 'No path provided'}), 400
-        if not is_path_allowed(session['username'], path):
-            return jsonify({'success': False, 'error': 'Forbidden'}), 403
+        path = resolve_user_path(session['username'], path)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w', encoding='utf-8') as f:
             f.write(d.get('content', ''))
@@ -2613,13 +2683,14 @@ def create_file_api():
 def rename_file_api():
     try:
         d = request.json or {}
-        old_path = d.get('old_path', '')
+        old_path = resolve_user_path(session['username'], d.get('old_path', ''))
         new_name = d.get('new_name', '')
         if not old_path or not new_name:
             return jsonify({'success': False, 'error': 'Missing params'}), 400
-        if not is_path_allowed(session['username'], old_path):
-            return jsonify({'success': False, 'error': 'Forbidden'}), 403
-        new_path = os.path.join(os.path.dirname(old_path), new_name)
+        safe_new_name = sanitize_user_filename(new_name)
+        if not safe_new_name:
+            return jsonify({'success': False, 'error': 'Invalid name'}), 400
+        new_path = resolve_user_path(session['username'], os.path.join(os.path.dirname(old_path), safe_new_name))
         os.rename(old_path, new_path)
         log_activity(session['username'], 'server.file.rename', f'{old_path} → {new_path}')
         return jsonify({'success': True})
@@ -2631,11 +2702,11 @@ def rename_file_api():
 def install_deps_api():
     try:
         d = request.json or {}
-        filepath = os.path.join(d.get('path', ''), d.get('filename', ''))
+        safe_filename = sanitize_user_filename(d.get('filename', ''))
+        base_path = resolve_user_path(session['username'], d.get('path', '') or get_user_path(session['username']))
+        filepath = resolve_user_path(session['username'], os.path.join(base_path, safe_filename))
         if not os.path.exists(filepath):
             return jsonify({'success': False, 'error': 'File not found'}), 404
-        if not is_path_allowed(session['username'], d.get('path', '')):
-            return jsonify({'success': False, 'error': 'Forbidden'}), 403
         result = auto_install_dependencies(filepath)
         return jsonify({'success': True, 'installed': result.get('installed', []), 'failed': result.get('failed', [])})
     except Exception as e:
@@ -2654,9 +2725,10 @@ def delete_file_api():
 @login_required
 def get_file_content():
     p = request.args.get('path')
-    if not p or not is_path_allowed(session['username'], p):
+    if not p:
         return jsonify({'success': False}), 403
     try:
+        p = resolve_user_path(session['username'], p)
         with open(p, 'r', encoding='utf-8', errors='ignore') as f:
             log_activity(session['username'], 'server.file.read', p)
             return jsonify({'content': f.read()})
@@ -2671,8 +2743,7 @@ def save_file_api():
         path = d.get('path', '')
         if not path:
             return jsonify({'success': False, 'error': 'No path provided'}), 400
-        if not is_path_allowed(session['username'], path):
-            return jsonify({'success': False, 'error': 'Forbidden'}), 403
+        path = resolve_user_path(session['username'], path)
         with open(path, 'w', encoding='utf-8') as f:
             f.write(d.get('content', ''))
         log_activity(session['username'], 'server.file.write', path)
@@ -2685,13 +2756,13 @@ def save_file_api():
 @login_required
 def run_file_api():
     d = request.json or {}
-    filepath = os.path.join(d.get('path',''), d.get('filename',''))
+    safe_filename = sanitize_user_filename(d.get('filename',''))
+    base_path = resolve_user_path(session['username'], d.get('path','') or get_user_path(session['username']))
+    filepath = resolve_user_path(session['username'], os.path.join(base_path, safe_filename))
     if not os.path.exists(filepath):
         return jsonify({'success': False, 'error': 'File not found'})
-    if not is_path_allowed(session['username'], d.get('path','')):
-        return jsonify({'success': False, 'error': 'Forbidden'})
-    if d.get('filename', '').lower().endswith('.zip'):
-        extract_dir = os.path.join(d['path'], d['filename'].replace('.zip', ''))
+    if safe_filename.lower().endswith('.zip'):
+        extract_dir = resolve_user_path(session['username'], os.path.join(base_path, safe_filename.replace('.zip', '')))
         os.makedirs(extract_dir, exist_ok=True)
         main = extract_and_find_main(filepath, extract_dir)
         if main:
@@ -2714,10 +2785,10 @@ def run_file_api():
         p = subprocess.Popen(cmd, **kwargs)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
-    pid = f"{session['username']}_{d.get('filename','f')}_{int(time.time())}"
-    file_processes[pid] = {'process': p, 'filename': d.get('filename',''), 'username': session['username'], 'output': [], 'port': run_port}
+    pid = f"{session['username']}_{safe_filename or 'f'}_{int(time.time())}"
+    file_processes[pid] = {'process': p, 'filename': safe_filename, 'username': session['username'], 'output': [], 'port': run_port}
     threading.Thread(target=read_process_output, args=(pid, p), kwargs={'store': file_processes}, daemon=True).start()
-    log_activity(session['username'], 'server.file.run', f"{d.get('filename','')} ({pid}) on {run_port}")
+    log_activity(session['username'], 'server.file.run', f"{safe_filename} ({pid}) on {run_port}")
     return jsonify({'success': True, 'process_id': pid, 'installed_result': installed, 'port': run_port})
 
 @app.route('/api/file/stop', methods=['POST'])
@@ -2781,6 +2852,8 @@ def get_running_files_api():
 @app.route('/api/exec', methods=['POST'])
 @login_required
 def execute_command_api():
+    if session.get('username') != MASTER_USERNAME:
+        return jsonify({'success': False, 'error': 'Terminal access is restricted to the owner'}), 403
     d = request.json
     cmd = d['command']
     cwd = d.get('cwd', get_user_path(session['username']))
@@ -2797,6 +2870,8 @@ def execute_command_api():
 @app.route('/api/process/start', methods=['POST'])
 @login_required
 def start_process_api():
+    if session.get('username') != MASTER_USERNAME:
+        return jsonify({'success': False, 'error': 'Custom process start is restricted to the owner'}), 403
     d = request.json
     def run():
         kwargs = dict(shell=True, cwd=d.get('cwd', BASE_PATH))
