@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+panel_data/
+*.log
+.env
+.venv/
+venv/
